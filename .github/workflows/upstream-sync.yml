@@ -1,0 +1,152 @@
+name: Sync upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Upstream branch name or refs/tags/<tag>
+        type: string
+        default: main
+      use_latest_release:
+        description: Use the latest stable upstream release tag
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout custom
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Sync main and prepare the custom update
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED_REF: ${{ inputs.target_ref }}
+          USE_LATEST_RELEASE: ${{ inputs.use_latest_release }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add -t main upstream https://github.com/pingdotgg/t3code.git
+          git branch main refs/remotes/origin/main
+
+          requested_ref="${REQUESTED_REF:-main}"
+          if [[ "$USE_LATEST_RELEASE" == true ]]; then
+            target_key=latest-release
+            sync_args=(--latest-release)
+          elif [[ "$requested_ref" == main ]]; then
+            target_key=main
+            sync_args=(--ref upstream/main)
+          else
+            case "$requested_ref" in
+              refs/tags/*)
+                git check-ref-format "$requested_ref"
+                git ls-remote --exit-code --refs upstream "$requested_ref" >/dev/null
+                sync_args=(--ref "$requested_ref")
+                ;;
+              *)
+                git check-ref-format "refs/heads/$requested_ref"
+                git config --add remote.upstream.fetch "+refs/heads/$requested_ref:refs/remotes/upstream/$requested_ref"
+                sync_args=(--ref "refs/remotes/upstream/$requested_ref")
+                ;;
+            esac
+            slug=$(printf '%s' "$requested_ref" | LC_ALL=C tr -cs 'a-zA-Z0-9' '-' | cut -c1-40)
+            digest=$(printf '%s' "$requested_ref" | git hash-object --stdin | cut -c1-12)
+            target_key="$slug-$digest"
+          fi
+          sync_branch="sync/upstream-$target_key"
+          body=$(mktemp)
+          trap 'rm -f -- "$body"' EXIT
+
+          sync_status=0
+          ./scripts/fork-sync.sh --no-push "${sync_args[@]}" || sync_status=$?
+
+          mirrored_main=$(git rev-parse main)
+          test "$mirrored_main" = "$(git rev-parse refs/remotes/upstream/main)"
+          if [[ "$mirrored_main" != "$(git rev-parse refs/remotes/origin/main)" ]]; then
+            # GitHub's fork sync can mirror upstream commits that change workflow files.
+            gh api --method POST "repos/$GH_REPO/merge-upstream" -f branch=main --jq .message
+            git fetch --quiet origin main
+            test "$mirrored_main" = "$(git rev-parse FETCH_HEAD)"
+          fi
+
+          if ((sync_status != 0)); then
+            git rev-parse --verify --quiet MERGE_HEAD >/dev/null || exit "$sync_status"
+            {
+              printf 'Git could not merge upstream commit %s into custom.\n\n' "$(git rev-parse MERGE_HEAD)"
+              printf 'Conflicting files\n\n'
+              git diff --name-only --diff-filter=U | sed 's/^/    /'
+              printf '\nRun the same sync locally.\n\n    ./scripts/fork-sync.sh --no-push'
+              printf ' %q' "${sync_args[@]}"
+              printf '\n\nResolve the files, stage them with git add, then run git merge --continue. Use git merge --abort to cancel.\n\n'
+              printf 'See [the fork runbook](%s/%s/blob/custom/docs/FORK_WORKFLOW.md).\n' "$GITHUB_SERVER_URL" "$GH_REPO"
+            } > "$body"
+            git merge --abort
+            issue_title="Upstream sync conflict ($target_key)"
+            issue=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" |
+              jq -rs --arg title "$issue_title" 'map(.[]) | map(select(.title == $title and (.pull_request | not))) | first | .number // empty')
+            if [[ -n "$issue" ]]; then
+              gh issue edit "$issue" --body-file "$body"
+            else
+              gh issue create --title "$issue_title" --body-file "$body"
+            fi
+            exit "$sync_status"
+          fi
+
+          if [[ "$(git rev-parse HEAD)" == "$(git rev-parse refs/remotes/origin/custom)" ]]; then
+            printf 'custom already contains the selected upstream revision.\n'
+            exit 0
+          fi
+
+          previous="refs/remotes/origin/$sync_branch"
+          push_head=HEAD
+          if git show-ref --verify --quiet "$previous" && ! git merge-base --is-ancestor "$previous" HEAD; then
+            # Keep the existing PR branch fast-forwardable only if its history leaves the candidate tree intact.
+            if git diff --quiet "$previous" HEAD &&
+               git rev-parse --verify --quiet 'HEAD^2' >/dev/null &&
+               git merge-base --is-ancestor 'HEAD^1' "$previous" &&
+               git merge-base --is-ancestor 'HEAD^2' "$previous"; then
+              push_head=$previous
+            else
+              candidate_tree=$(git rev-parse 'HEAD^{tree}')
+              if ! git merge --no-ff --no-edit --no-commit "$previous"; then
+                git merge --abort
+                printf 'Existing sync branch %s conflicts with this update.\n' "$sync_branch" >&2
+                exit 1
+              fi
+              if [[ "$(git write-tree)" != "$candidate_tree" ]]; then
+                git merge --abort
+                printf 'Existing sync branch %s would change the candidate tree.\n' "$sync_branch" >&2
+                exit 1
+              fi
+              git commit --no-edit
+            fi
+          fi
+          git push origin "$push_head:refs/heads/$sync_branch"
+
+          title="Sync upstream ($target_key)"
+          printf 'Merge the selected upstream revision into custom.\n\n[Workflow run](%s/%s/actions/runs/%s)\n' \
+            "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_RUN_ID" > "$body"
+          pr=$(gh pr list --state open --base custom --head "$sync_branch" --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" ]]; then
+            gh pr edit "$pr" --title "$title" --body-file "$body"
+          else
+            gh pr create --base custom --head "$sync_branch" --title "$title" --body-file "$body"
+          fi
